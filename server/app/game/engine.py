@@ -28,6 +28,8 @@ class Player:
     cloak_pending: bool = False
     invisible_until: int = 0
     next_decay_tick: int = 0
+    skin: int = 1
+    last_move_ts: float = 0.0
 
     @property
     def radius(self) -> float:
@@ -42,6 +44,7 @@ class Item:
     x: float
     y: float
     radius: int
+    ver: int = 1
 
 
 class World:
@@ -55,6 +58,7 @@ class World:
         self.events: list[dict] = []
         self.event_id = 0
         self.items: list[Item] = []
+        self.items_version = 1
         item_id = 0
         for tier, (count, value, rad) in COLLECTIBLES.items():
             for _ in range(count):
@@ -70,9 +74,9 @@ class World:
                 return x, y
         return float(self.rng.randint(margin, WIDTH-margin)), float(self.rng.randint(margin, HEIGHT-margin))
 
-    def _make_item(self, item_id: int, tier: str, value: int, radius: int) -> Item:
+    def _make_item(self, item_id: int, tier: str, value: int, radius: int, ver: int = 1) -> Item:
         x, y = self._spawn()
-        return Item(item_id, tier, value, x, y, radius)
+        return Item(item_id, tier, value, x, y, radius, ver=ver)
 
     def _event(self, kind: str, **data: object) -> None:
         self.event_id += 1
@@ -90,13 +94,13 @@ class World:
             player.x, player.y = self._spawn()
         self._event('start', round=self.round)
 
-    def add_player(self, player_id: str, name: str) -> Player:
+    def add_player(self, player_id: str, name: str, skin: int = 1) -> Player:
         if len(self.players) >= ROOM_CAPACITY:
             raise ValueError('Room full')
         if player_id in self.players:
             raise ValueError('Duplicate player')
         x, y = self._spawn()
-        player = Player(player_id, name, x, y, next_decay_tick=self.tick + DECAY_INTERVAL_TICKS)
+        player = Player(player_id, name, x, y, skin=skin, next_decay_tick=self.tick + DECAY_INTERVAL_TICKS)
         self.players[player_id] = player
         self._event('join', actor=player_id)
         if self.phase == 'waiting' and len(self.players) >= 2:
@@ -129,7 +133,15 @@ class World:
             self._start_round()
         return True
 
-    def accept_input(self, player_id: str, seq: int, dx: int, dy: int, cloak: bool) -> bool:
+    def accept_input(
+        self,
+        player_id: str,
+        seq: int,
+        dx: int,
+        dy: int,
+        cloak: bool,
+        client_ts: float = 0.0,
+    ) -> bool:
         player = self.players.get(player_id)
         if player is None or not player.alive or self.phase != 'running' or seq <= player.seq:
             return False
@@ -137,6 +149,8 @@ class World:
             return False
         player.seq, player.dx, player.dy = seq, dx, dy
         player.cloak_pending = player.cloak_pending or cloak
+        if client_ts > 0.0:
+            player.last_move_ts = client_ts
         return True
 
     def _finish_if_needed(self) -> None:
@@ -174,7 +188,10 @@ class World:
             eater = min(near, key=lambda p: (math.hypot(p.x-item.x, p.y-item.y), p.id))
             eater.credits += item.value
             self._event('collect', actor=eater.id, tier=item.tier, value=item.value, credits=eater.credits)
-            self.items[index] = self._make_item(item.id, item.tier, item.value, item.radius)
+            self.items_version += 1
+            self.items[index] = self._make_item(
+                item.id, item.tier, item.value, item.radius, ver=self.items_version
+            )
 
         # Resolution order makes simultaneous contacts deterministic.
         # Invisibility conceals position but does NOT confer collision immunity.
@@ -202,19 +219,73 @@ class World:
                     self._event('decay', actor=player_id, amount=old_credits - player.credits, credits=player.credits)
         self._finish_if_needed()
 
+    def _serialize_players(self, viewer_id: str | None = None, reveal_hidden: bool = False) -> list[dict]:
+        result: list[dict] = []
+        for p in sorted(self.players.values(), key=lambda p: p.id):
+            if not (reveal_hidden or not p.alive or visible_to(p.id, viewer_id, self.tick, p.invisible_until)):
+                continue
+            entry: dict = {
+                'id': p.id,
+                'name': p.name,
+                'x': round(p.x, 2),
+                'y': round(p.y, 2),
+                'credits': p.credits,
+                'radius': round(p.radius, 2),
+                'alive': p.alive,
+                'invisible': self.tick < p.invisible_until,
+                'dx': p.dx,
+                'dy': p.dy,
+                'seq': p.seq,
+                'skin': p.skin,
+            }
+            if viewer_id is not None and p.id == viewer_id and p.last_move_ts > 0.0:
+                entry['ack_ts'] = round(p.last_move_ts, 2)
+            result.append(entry)
+        return result
+
     def snapshot(self, viewer_id: str | None = None, reveal_hidden: bool = False) -> dict:
         # Player-specific projection: invisible players are visible only to themselves.
         return {
             'type': 'snapshot', 'room': self.room, 'tick': self.tick,
             'phase': self.phase, 'round': self.round, 'winner': self.winner,
-            'players': [
-                {'id': p.id, 'name': p.name, 'x': round(p.x, 3), 'y': round(p.y, 3),
-                 'credits': p.credits, 'radius': round(p.radius, 3), 'alive': p.alive,
-                 'invisible': self.tick < p.invisible_until}
-                for p in sorted(self.players.values(), key=lambda p: p.id)
-                if reveal_hidden or not p.alive or visible_to(p.id, viewer_id, self.tick, p.invisible_until)
-            ],
+            'players': self._serialize_players(viewer_id=viewer_id, reveal_hidden=reveal_hidden),
             'items': [{'id': i.id, 'tier': i.tier, 'value': i.value,
                        'x': i.x, 'y': i.y, 'radius': i.radius} for i in self.items],
             'events': list(self.events),
         }
+
+    def delta_snapshot(
+        self,
+        viewer_id: str,
+        last_items_version: int,
+        last_event_id: int,
+    ) -> tuple[dict, int, int]:
+        new_events = [e for e in self.events if e['id'] > last_event_id]
+        payload: dict = {
+            'type': 'snapshot',
+            'room': self.room,
+            'tick': self.tick,
+            'phase': self.phase,
+            'round': self.round,
+            'winner': self.winner,
+            'delta': True,
+            'items_ver': self.items_version,
+            'players': self._serialize_players(viewer_id=viewer_id, reveal_hidden=False),
+            'events': new_events,
+        }
+        if last_items_version < 0:
+            payload['items'] = [
+                {'id': i.id, 'tier': i.tier, 'value': i.value,
+                 'x': i.x, 'y': i.y, 'radius': i.radius}
+                for i in self.items
+            ]
+        elif last_items_version < self.items_version:
+            changed_items = [
+                {'id': i.id, 'tier': i.tier, 'value': i.value,
+                 'x': i.x, 'y': i.y, 'radius': i.radius}
+                for i in self.items
+                if i.ver > last_items_version
+            ]
+            if changed_items:
+                payload['items_patch'] = changed_items
+        return payload, self.items_version, self.event_id

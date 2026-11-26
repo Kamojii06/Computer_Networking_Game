@@ -2,25 +2,150 @@
  * You may implement polling, long polling, or another transport here while
  * preserving the public ClientTransport interface in main.ts.
  */
-import type { Action, ConnectionOptions, NetworkHooks, Welcome, Snapshot } from '../core/contracts';
-import { decodeServerMessage, encodeInput } from './protocol';
+import type { Action, ConnectionOptions, MoveEntry, NetworkHooks, Welcome, Snapshot } from '../core/contracts';
+import { decodeServerMessage, encodeInput, reconstructSnapshot } from './protocol';
+
+const SESSION_STORAGE_KEY = 'tag_lagged_session_id';
+const PROFILE_STORAGE_KEY = 'tag_lagged_profile_meta';
+
+export type StoredProfileMeta = {
+  name: string;
+  room: string;
+  active: boolean;
+};
+
+export function getOrCreateSessionId(): string {
+  try {
+    const existing = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
+      return existing;
+    }
+    const bytes = new Uint8Array(12);
+    if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i++) {
+        bytes[i] = Math.floor(Math.random() * 256);
+      }
+    }
+    const token = 'sess_' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+    window.localStorage.setItem(SESSION_STORAGE_KEY, token);
+    return token;
+  } catch {
+    return 'sess_' + Math.random().toString(36).slice(2, 14) + Date.now().toString(36);
+  }
+}
+
+export function saveProfileMeta(meta: StoredProfileMeta): void {
+  try {
+    window.localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(meta));
+  } catch {}
+}
+
+export function loadProfileMeta(): StoredProfileMeta | null {
+  try {
+    const raw = window.localStorage.getItem(PROFILE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed.name === 'string' && typeof parsed.room === 'string') {
+      return {
+        name: parsed.name,
+        room: parsed.room,
+        active: Boolean(parsed.active),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+
+export class MoveList {
+  private moves: MoveEntry[] = [];
+  private lastMoveTime = 0;
+
+  addMove(action: Action, timestamp: number): MoveEntry {
+    const deltaTime = this.lastMoveTime > 0
+      ? Math.min(0.25, Math.max(0.01, (timestamp - this.lastMoveTime) / 1000))
+      : 0.1;
+    this.lastMoveTime = timestamp;
+    const entry: MoveEntry = {
+      seq: action.seq,
+      dx: action.dx,
+      dy: action.dy,
+      cloak: action.cloak,
+      timestamp,
+      deltaTime,
+    };
+    this.moves.push(entry);
+    if (this.moves.length > 64) {
+      this.moves.splice(0, this.moves.length - 64);
+    }
+    return entry;
+  }
+
+  removeProcessedMoves(lastProcessedSeq: number): void {
+    while (this.moves.length > 0 && this.moves[0].seq <= lastProcessedSeq) {
+      this.moves.shift();
+    }
+  }
+
+  getRecentMoves(maxCount = 3): Array<{ seq: number; dx: number; dy: number; cloak: boolean }> {
+    return this.moves.slice(-maxCount).map(m => ({
+      seq: m.seq,
+      dx: m.dx,
+      dy: m.dy,
+      cloak: m.cloak,
+    }));
+  }
+
+  getUnacknowledgedMoves(): readonly MoveEntry[] {
+    return this.moves;
+  }
+
+  clear(): void {
+    this.moves = [];
+    this.lastMoveTime = 0;
+  }
+}
 
 export class ClientTransport {
   private socket: WebSocket | null = null;
   private probe: number | undefined;
   private hooks: NetworkHooks;
+  private sessionId: string;
+  private ownPlayerId = '';
+  private smoothedRtt = 0;
+  public readonly moveList = new MoveList();
 
-  constructor(hooks: NetworkHooks) { this.hooks = hooks; }
+  constructor(hooks: NetworkHooks) {
+    this.hooks = hooks;
+    this.sessionId = getOrCreateSessionId();
+  }
 
-  connect({ name, room }: ConnectionOptions): void {
-    this.disconnect();
+  getSessionId(): string {
+    return this.sessionId;
+  }
+
+  connect({ name, room, session_id, skin }: ConnectionOptions): void {
+    this.disconnect(false);
+    this.moveList.clear();
+    const activeSessionId = session_id ?? this.sessionId;
+    saveProfileMeta({ name, room, active: true });
     const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${scheme}//${location.host}/ws`;
     const socket = new WebSocket(url);
     this.socket = socket;
     this.hooks.onStatus('Connecting...');
     socket.onopen = () => {
-      socket.send(JSON.stringify({ type: 'join', name, room }));
+      socket.send(JSON.stringify({
+        type: 'join',
+        name,
+        room,
+        session_id: activeSessionId,
+        skin: skin ?? 1
+      }));
       this.hooks.onStatus('Connected');
       this.probe = window.setInterval(() => {
         if (socket.readyState === WebSocket.OPEN) {
@@ -31,10 +156,35 @@ export class ClientTransport {
     socket.onmessage = (event: MessageEvent<string>) => {
       const msg = decodeServerMessage(event.data);
       if (!msg) return;
-      if (msg.type === 'welcome') this.hooks.onWelcome(msg);
-      if (msg.type === 'snapshot') this.hooks.onSnapshot(msg);
-      if (msg.type === 'pong') this.hooks.onPong(Math.max(0, performance.now() - msg.nonce));
-      if (msg.type === 'error') this.hooks.onStatus(`Server error: ${msg.message}`);
+      if (msg.type === 'welcome') {
+        this.ownPlayerId = msg.id;
+        this.moveList.clear();
+        this.hooks.onWelcome(msg);
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: 'ping', nonce: Math.round(performance.now()) }));
+        }
+      }
+      if (msg.type === 'snapshot') {
+        if (this.ownPlayerId) {
+          const me = msg.players.find(p => p.id === this.ownPlayerId);
+          if (me && typeof me.seq === 'number' && me.seq >= 0) {
+            this.moveList.removeProcessedMoves(me.seq);
+          }
+        }
+        this.hooks.onSnapshot(msg);
+      }
+      if (msg.type === 'pong') {
+        const sampleRtt = Math.max(0, performance.now() - msg.nonce);
+        this.smoothedRtt = this.smoothedRtt > 0
+          ? (sampleRtt < this.smoothedRtt
+              ? this.smoothedRtt * 0.4 + sampleRtt * 0.6
+              : this.smoothedRtt * 0.7 + sampleRtt * 0.3)
+          : sampleRtt;
+        this.hooks.onPong(this.smoothedRtt);
+      }
+      if (msg.type === 'error') {
+        this.hooks.onStatus(`Server error: ${msg.message}`);
+      }
     };
     socket.onclose = () => {
       if (this.socket !== socket) return;
@@ -45,17 +195,56 @@ export class ClientTransport {
   }
 
   sendInput(action: Action): void {
-    if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(encodeInput(action));
+    const now = Math.round(performance.now() * 100) / 100;
+    this.moveList.addMove(action, now);
+    if (this.socket?.readyState === WebSocket.OPEN) {
+      const enrichedAction: Action = {
+        ...action,
+        client_ts: now,
+        moves: this.moveList.getRecentMoves(3),
+      };
+      this.socket.send(encodeInput(enrichedAction));
+    }
   }
 
   rejoin(): void {
-    if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify({ type: 'rejoin' }));
+    this.moveList.clear();
+    if (this.socket?.readyState === WebSocket.OPEN) {
+      this.socket.send(JSON.stringify({ type: 'rejoin' }));
+    }
   }
-  disconnect(): void {
+
+  disconnect(sendExplicitLeave = true): void {
     this.clearProbe();
+    this.moveList.clear();
     const previous = this.socket;
     this.socket = null;
-    previous?.close();
+    if (!previous) return;
+    previous.onmessage = null;
+    previous.onerror = null;
+    previous.onclose = null;
+    if (sendExplicitLeave) {
+      const meta = loadProfileMeta();
+      if (meta) {
+        saveProfileMeta({ ...meta, active: false });
+      }
+      if (previous.readyState === WebSocket.OPEN) {
+        try {
+          previous.send(JSON.stringify({ type: 'leave' }));
+        } catch {}
+      }
+    }
+    if (previous.readyState === WebSocket.CONNECTING) {
+      previous.onopen = () => {
+        try {
+          previous.close(1000);
+        } catch {}
+      };
+    } else if (previous.readyState === WebSocket.OPEN) {
+      try {
+        previous.close(1000);
+      } catch {}
+    }
   }
 
   private clearProbe(): void {
@@ -99,7 +288,7 @@ export class ScenarioDataTransport {
       try {
         const message = JSON.parse(event.data) as Record<string, unknown>;
         if (message.type === 'welcome') this.hooks.onWelcome(message as unknown as Welcome);
-        else if (message.type === 'snapshot') this.hooks.onSnapshot(message as unknown as Snapshot);
+        else if (message.type === 'snapshot') this.hooks.onSnapshot(reconstructSnapshot(message));
         else if (message.type === 'sim_game_ack') {
           const key = String(message.tick) + ':' + String(message.index);
           const pending = this.awaiting.get(key);
@@ -160,7 +349,15 @@ export class ScenarioDataTransport {
   }
 
   close(): void {
-    this.socket?.close();
+    const prev = this.socket;
     this.socket = null;
+    if (!prev) return;
+    if (prev.readyState === WebSocket.CONNECTING) {
+      prev.addEventListener('open', () => {
+        try { prev.close(1000); } catch {}
+      }, { once: true });
+    } else if (prev.readyState === WebSocket.OPEN) {
+      try { prev.close(1000); } catch {}
+    }
   }
 }
